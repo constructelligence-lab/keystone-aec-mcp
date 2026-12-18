@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "keystone-aec-mcp"
+version = "0.1.0"
+description = "MCP server for construction files: IFC, DXF, Excel and PDF, with RFI, submittal, spec compare, pay application and takeoff checks"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+keywords = ["mcp", "construction", "aec", "bim", "ifc", "dxf", "quantity-takeoff", "rfi", "submittals", "pay-application"]
+dependencies = ["mcp", "openpyxl", "pypdf", "ezdxf", "ifcopenshell"]
+
+[project.scripts]
+keystone-aec-mcp = "keystone_aec_mcp:main"
+
+[project.urls]
+Repository = "https://github.com/constructelligence-lab/keystone-aec-mcp"
+Models = "https://huggingface.co/constructelligence"
