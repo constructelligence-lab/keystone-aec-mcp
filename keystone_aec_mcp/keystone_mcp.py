@@ -164,6 +164,22 @@ def build(root: str, out: str = ""):
         return deliver(workflows.pay_app_check(load(file, "xlsx"), rate), excel_name)
 
     @mcp.tool()
+    def pay_application_continuity(previous_file: str, current_file: str, excel_name: str = "") -> dict:
+        """Last period's pay application against this one: brought-forward amounts, changed or missing lines, by cell."""
+        return deliver(workflows.pay_app_continuity(load(previous_file, "xlsx"), load(current_file, "xlsx")), excel_name)
+
+    @mcp.tool()
+    def change_order_check(file: str, markup_cap_percent: float | None = None, excel_name: str = "") -> dict:
+        """Change order pricing in Excel: quantity x rate, subtotal and total, overhead and profit against a cap."""
+        return deliver(workflows.change_order_check(load(file, "xlsx"), markup_cap_percent), excel_name)
+
+    @mcp.tool()
+    def notice_deadlines(file: str, event_date: str, holidays: list[str] | None = None, as_of: str = "",
+                         excel_name: str = "") -> dict:
+        """Time limits for notices in a contract PDF, dated from event_date (YYYY-MM-DD), with the clause quoted."""
+        return deliver(workflows.notice_deadlines(load(file, "pdf"), event_date, holidays, as_of), excel_name)
+
+    @mcp.tool()
     def drawing_takeoff(file: str, area_layer: str = "", name_layer: str = "", excel_name: str = "") -> dict:
         """Lengths and block counts by layer of a DXF drawing, plus room areas when both layer names are given."""
         ns = proj.tools(file, "dxf")

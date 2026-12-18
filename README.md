@@ -37,6 +37,9 @@ Without uv: `pip install git+https://github.com/constructelligence-lab/keystone-
 | `submittal_register` | Submittals required by each specification section (PDF) | Page and line |
 | `spec_revision_compare` | Clauses added, removed or with changed figures (two PDFs) | Page and quote from both |
 | `pay_application_check` | Sum, percentage, balance and retainage errors (G702/G703 style Excel) | Sheet and cell |
+| `pay_application_continuity` | Amounts brought forward wrongly, changed scheduled values, missing lines between two periods | Sheet and cell, both files |
+| `change_order_check` | Quantity x rate, subtotal and total errors; markup above your cap | Sheet and cell |
+| `notice_deadlines` | The date each "within N days" notice clause runs out after an event (not legal advice) | Clause, page and quote |
 | `drawing_takeoff` | Lengths, block counts and room areas (DXF) | Layer and name |
 
 With `--out`, a check can also save its rows to a new Excel file in that folder. It never changes your files.

@@ -95,57 +95,230 @@ def spec_compare(old: dict, new: dict) -> dict:
 
 PAY = {"scheduled": "scheduled value", "previous": "previous", "current": "this period", "stored": "stored",
        "total": "total completed", "percent": "%", "balance": "balance", "retainage": "retainage"}
+# patterns for those words; a "retainage %" or "retainage rate" column is a setting, not the amount held
+PAY_PATTERNS = {**{k: re.escape(w) for k, w in PAY.items()}, "retainage": r"retainage(?!.*(%|rate|override))"}
+
+
+def _unsaved(*books: dict) -> list:
+    """A note when formulas carry no saved result: those lines cannot be checked and must not pass silently."""
+    n = sum(bool(c.get("formula")) and c.get("value") is None for b in books for sh in b["sheets"] for c in sh["cells"].values())
+    return [f"NOT CHECKED: {n} formula cells have no saved result. Open the workbook in Excel, save it and run again."] if n else []
+
+
+UNSAVED = object()      # a formula with no saved result: unknown, which is not the same as zero
+
+
+def _table(sheet: dict, words: dict, need: set):
+    """The first header row naming every column in `need`, the column of each named word, and the rows below it."""
+    cells: dict = {}
+    for ref, c in sheet["cells"].items():
+        m = re.match(r"([A-Z]+)(\d+)", ref)
+        unsaved = c.get("formula") and c.get("value") is None
+        cells.setdefault(int(m.group(2)), {})[m.group(1)] = UNSAVED if unsaved else c["value"]
+    order = lambda col: (len(col), col)
+    # one header row first, then two or three read together: AIA G703 splits its column titles over several rows
+    for depth in (1, 2, 3):
+        for r in sorted(cells):
+            head: dict = {}
+            for x in range(r, r + depth):
+                for col, v in cells.get(x, {}).items():
+                    if isinstance(v, str):
+                        head[col] = f"{head.get(col, '')} {v}".strip()
+            cols: dict = {}
+            for col in sorted(head, key=order):
+                for name, word in words.items():
+                    if name not in cols and re.search(word, " ".join(head[col].lower().split())):
+                        cols[name] = col
+                        break
+            if need <= set(cols):
+                return cols, [(x, cells[x]) for x in sorted(cells) if x >= r + depth]
+    return None, []
+
+
+def _number(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _schedule(xlsx: dict) -> dict:
+    """Schedule-of-values lines by item label: {key: {"sheet", "row", "cols", "cells", "label"}}."""
+    out: dict = {}
+    for sh in xlsx["sheets"]:
+        cols, body = _table(sh, PAY_PATTERNS, {"scheduled", "total"})
+        for r, row in body:
+            label = " ".join(str(v) for v in row.values() if isinstance(v, str)).strip()
+            if _number(row.get(cols["scheduled"])) is None or "total" in label.lower():
+                continue
+            out.setdefault(label.lower() or f"row {r}", {"sheet": sh["name"], "row": r, "cols": cols, "cells": row, "label": label})
+    return out
+
+
+def pay_app_continuity(previous: dict, current: dict, tolerance: float = 0.01) -> dict:
+    """This period's pay application against last period's: brought-forward amounts, scheduled values, missing lines."""
+    old, new, rows = _schedule(previous), _schedule(current), []
+    value = lambda line, k: _number(line["cells"].get(line["cols"].get(k))) or 0.0
+    ref = lambda line, k: f'{line["cols"][k]}{line["row"]}' if k in line["cols"] else f'row {line["row"]}'
+
+    def bad(line, k, problem, before, now, before_cell):
+        rows.append({"sheet": line["sheet"], "cell": ref(line, k), "line": line["label"], "problem": problem,
+                     "previous_application": before, "this_application": now, "previous_cell": before_cell})
+    for key, line in new.items():
+        if key not in old:
+            bad(line, "scheduled", "line was not on the previous application", "", value(line, "scheduled"), "")
+            continue
+        was = old[key]
+        if any(x["cells"].get(x["cols"].get(k)) is UNSAVED for x in (line, was) for k in ("previous", "current", "total")):
+            continue
+        if abs(value(line, "scheduled") - value(was, "scheduled")) > tolerance:
+            bad(line, "scheduled", "scheduled value changed: needs an approved change order", value(was, "scheduled"),
+                value(line, "scheduled"), ref(was, "scheduled"))
+        if "previous" in line["cols"]:
+            installed = value(was, "previous") + value(was, "current")
+            # some forms carry stored materials forward, AIA G703 does not: either figure is accepted
+            if min(abs(value(line, "previous") - installed), abs(value(line, "previous") - value(was, "total"))) > tolerance:
+                bad(line, "previous", "brought-forward amount does not match last application", round(installed, 2),
+                    value(line, "previous"), ref(was, "total"))
+    for key, was in old.items():
+        if key not in new:
+            bad(was, "total", "line on the previous application is missing now", value(was, "total"), "", ref(was, "total"))
+    return {"summary": {"lines_previous": len(old), "lines_now": len(new), "problems": len(rows)}, "rows": rows,
+            "notes": ["Lines are matched by their text. previous_cell refers to the previous application's workbook.", *_unsaved(previous, current)]
+            if old and new else ["No schedule of values found in one of the files.", *_unsaved(previous, current)]}
+
+
+CHANGE = {"quantity": r"qty|quantity", "rate": r"rate|unit (price|cost)", "amount": r"amount|total|extension|price"}
+MARKUP = re.compile(r"overhead|profit|mark[\s-]?up|\bohp\b|\bo&p\b", re.I)
+
+
+def change_order_check(xlsx: dict, markup_cap_percent: float | None = None, tolerance: float = 0.01) -> dict:
+    """Change order pricing: quantity x rate, the total against the lines, and markup against the contract's cap."""
+    rows, lines_checked = [], 0
+    for sh in xlsx["sheets"]:
+        cols, body = _table(sh, CHANGE, {"amount"})
+        if cols is None:
+            continue
+        direct, markup = 0.0, 0.0
+        partial = any(row.get(cols["amount"]) is UNSAVED for _, row in body)
+        for r, row in body:
+            label = " ".join(str(v) for v in row.values() if isinstance(v, str)).strip()
+            amount = _number(row.get(cols["amount"]))
+            if amount is None:
+                continue
+            lines_checked += 1
+
+            def bad(problem, expected):
+                rows.append({"sheet": sh["name"], "cell": f'{cols["amount"]}{r}', "line": label, "problem": problem,
+                             "shown": amount, "expected": round(expected, 2)})
+            if partial and (MARKUP.search(label) or re.search(r"total", label, re.I)):
+                continue
+            if MARKUP.search(label):
+                markup += amount
+                if markup_cap_percent is not None and markup - direct * markup_cap_percent / 100 > tolerance:
+                    bad(f"markup is above the {markup_cap_percent:g}% cap on direct cost", direct * markup_cap_percent / 100 - (markup - amount))
+            elif re.search(r"sub[\s-]?total", label, re.I):
+                if abs(amount - direct) > tolerance:
+                    bad("subtotal is not the sum of the lines above", direct)
+            elif re.search(r"\btotal\b", label, re.I):
+                if abs(amount - direct - markup) > tolerance:
+                    bad("total is not lines plus markup", direct + markup)
+            else:
+                q, rate = _number(row.get(cols.get("quantity"))), _number(row.get(cols.get("rate")))
+                if q is not None and rate is not None and abs(amount - q * rate) > tolerance:
+                    bad("amount is not quantity x rate", q * rate)
+                direct += amount
+    notes = ["Markup is compared with the direct cost lines above it; take the cap from your contract."]
+    if not lines_checked:
+        notes = ["No priced lines found: a header row needs an 'Amount' or 'Total' column."]
+    return {"summary": {"lines_checked": lines_checked, "problems": len(rows)}, "rows": rows, "notes": notes + _unsaved(xlsx)}
+
+
+WORDS = {w: n for n, w in enumerate("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen".split(), 1)}
+WORDS.update({"twenty": 20, "twenty-one": 21, "twenty-eight": 28, "thirty": 30, "forty-five": 45, "sixty": 60, "ninety": 90})
+WITHIN = re.compile(r"\b(?:within|not later than|no later than)\s+(?:([a-z-]+)\s*\((\d+)\)|(\d+)|([a-z-]+))\s*"
+                    r"(calendar |working |business )?(days?)\b", re.I)
+
+
+def notice_deadlines(pdf: dict, event_date: str, holidays: list | None = None, as_of: str = "") -> dict:
+    """Every notice clause with a time limit, the date it runs out for an event on event_date, and the clause quoted."""
+    start, hol = dt.date.fromisoformat(event_date), {dt.date.fromisoformat(h) for h in holidays or []}
+    today = dt.date.fromisoformat(as_of) if as_of else None
+    clauses: list = []                      # [number, page, text], wrapped lines joined to their clause
+    shape = lambda line: re.sub(r"\d+", "#", " ".join(line.split()))
+    seen: dict = {}
+    for text in pdf["pages"]:
+        for key in {shape(x) for x in text.splitlines()}:
+            seen[key] = seen.get(key, 0) + 1
+    repeated = {k for k, v in seen.items() if len(pdf["pages"]) >= 4 and v > len(pdf["pages"]) / 2}
+    for n, text in enumerate(pdf["pages"], 1):
+        for line in text.splitlines():
+            if shape(line) in repeated:
+                continue
+            s = " ".join(line.split())
+            m = re.match(r"(\d{1,2}(?:\.\d{1,2})+)\s+\S", s)
+            if m or not clauses:
+                clauses.append([m.group(1) if m else "", n, s])
+            elif s:
+                clauses[-1][2] += " " + s
+    rows = []
+    for number, page, text in clauses:
+        for sentence in re.split(r"(?<=[.;])\s+(?=[A-Z(])", text):
+            if not re.search(r"notice|notif|claim|writing|written", sentence, re.I):
+                continue
+            for m in WITHIN.finditer(sentence):
+                word = (m.group(4) or m.group(1) or "").lower()
+                days = int(m.group(2) or m.group(3) or 0) or WORDS.get(word, 0)
+                if not days:
+                    continue
+                kind = (m.group(5) or "").strip().lower()
+                due = _working_days_after(start, days, hol) if kind in ("working", "business") else start + dt.timedelta(days=days)
+                rows.append({"clause": number, "page": page, "days": days, "day_type": kind or "not stated (counted as calendar)",
+                             "deadline": due.isoformat(), "state": "" if not today else "PASSED" if today > due else "open",
+                             "quote": sentence.strip()})
+    rows.sort(key=lambda r: r["deadline"])
+    return {"summary": {"time_limits": len(rows), "earliest": rows[0]["deadline"] if rows else None}, "rows": rows,
+            "notes": [f"Counted from {event_date}. A clause may run from a different event (receipt, awareness, an instruction): "
+                      "read the quote.", "Not legal advice. Limits stated without the word 'within' can be missed."]}
 
 
 def pay_app_check(xlsx: dict, retainage_rate: float | None = None, tolerance: float = 0.01) -> dict:
     """Line arithmetic of a G702/G703-style schedule of values: totals, percent, balance, retainage, over-billing."""
-    rows, checked = [], 0
+    rows, checked, excluded = [], 0, 0
     for sh in xlsx["sheets"]:
-        cells = {}
-        for ref, c in sh["cells"].items():
-            m = re.match(r"([A-Z]+)(\d+)", ref)
-            cells.setdefault(int(m.group(2)), {})[m.group(1)] = c["value"]
-        head, cols = None, {}
-        for r in sorted(cells):
-            found = {}
-            for col, v in cells[r].items():
-                for name, word in PAY.items():
-                    if isinstance(v, str) and word in v.lower() and name not in found:
-                        found[name] = col
-                        break
-            if {"scheduled", "total"} <= set(found):
-                head, cols = r, found
-                break
-        if head is None:
-            continue
-        for r in sorted(x for x in cells if x > head):
-            get = lambda k: cells[r].get(cols.get(k)) if k in cols else None
+        cols, body = _table(sh, PAY_PATTERNS, {"scheduled", "total"})
+        for r, row in body:
+            get = lambda k: row.get(cols.get(k)) if k in cols else None
             num = lambda k: get(k) if isinstance(get(k), (int, float)) else 0.0
-            label = next((v for v in cells[r].values() if isinstance(v, str)), "")
+            label = next((v for v in row.values() if isinstance(v, str)), "")
             if not isinstance(get("scheduled"), (int, float)) or not isinstance(get("total"), (int, float)) or "total" in label.lower():
                 continue
             checked += 1
+            known = lambda *ks: not any(get(k) is UNSAVED for k in ks)
 
             def bad(what, k, expected):
                 rows.append({"sheet": sh["name"], "cell": f"{cols[k]}{r}", "line": label, "problem": what,
                              "shown": get(k), "expected": round(expected, 2)})
             total = num("previous") + num("current") + num("stored")
-            if {"previous", "current"} <= set(cols) and abs(num("total") - total) > tolerance:
+            if {"previous", "current"} <= set(cols) and known("previous", "current", "stored") and abs(num("total") - total) > tolerance:
                 bad("total is not previous + this period + stored", "total", total)
             if num("total") - num("scheduled") > tolerance:
                 bad("billed more than the scheduled value", "total", num("scheduled"))
-            if "balance" in cols and abs(num("balance") - (num("scheduled") - num("total"))) > tolerance:
+            if "balance" in cols and known("balance") and abs(num("balance") - (num("scheduled") - num("total"))) > tolerance:
                 bad("balance is not scheduled value - total", "balance", num("scheduled") - num("total"))
             if "percent" in cols and isinstance(get("percent"), (int, float)) and num("scheduled"):
                 pct, want = get("percent"), num("total") / num("scheduled")
                 if abs((pct / 100 if pct > 1.5 else pct) - want) > 0.005:
                     bad("percent complete does not match", "percent", want * 100 if pct > 1.5 else want)
-            if retainage_rate is not None and "retainage" in cols:
+            if retainage_rate is not None and "retainage" in cols and known("retainage"):
+                # contracts hold retainage on everything billed, or on completed work and not on stored materials
                 want = num("total") * retainage_rate
-                if abs(num("retainage") - want) > max(tolerance, 0.5):
-                    bad(f"retainage is not {retainage_rate:.0%} of total", "retainage", want)
+                work = (num("total") - num("stored")) * retainage_rate
+                if min(abs(num("retainage") - want), abs(num("retainage") - work)) > max(tolerance, 0.5):
+                    bad(f"retainage is not {retainage_rate:.0%} of total, with or without stored materials", "retainage", want)
+                elif abs(num("retainage") - want) > max(tolerance, 0.5):
+                    excluded += 1
     return {"summary": {"lines_checked": checked, "problems": len(rows)}, "rows": rows,
-            "notes": [] if checked else ["No schedule of values found: a header row needs 'Scheduled Value' and 'Total Completed'."]}
+            "notes": ([] if checked else ["No schedule of values found: a header row needs 'Scheduled Value' and 'Total Completed'."])
+            + ([f"{excluded} lines hold retainage on completed work only, not on stored materials: check the contract allows it."] if excluded else [])
+            + _unsaved(xlsx)}
 
 
 def drawing_takeoff(dxf: dict, ns: dict, area_layer: str = "", name_layer: str = "") -> dict:
