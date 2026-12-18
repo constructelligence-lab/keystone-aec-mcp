@@ -54,6 +54,6 @@ contractual advice.
 
 [Keystone AEC models](https://huggingface.co/constructelligence), open-weight models for construction (this server works
 with any MCP client and does not need them) · [construction-mcp](https://github.com/constructelligence-lab/construction-mcp) ·
-[bim2data](https://github.com/constructelligence-lab/bim2data) · [open-takeoff](https://github.com/constructelligence-lab/open-takeoff)
+[bim2data](https://github.com/constructelligence-lab/bim2data) · [sheetmeasure](https://github.com/constructelligence-lab/sheetmeasure)
 
 Apache 2.0.
